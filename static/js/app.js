@@ -46,6 +46,24 @@ function rowTime(ts, day) {  // report times are 'YYYY-MM-DD HH:MM' already in c
   if (!ts) return '—';
   return esc(ts.slice(11)) + (ts.slice(0, 10) !== day ? ` <small class="muted">${t('r.next_day')}</small>` : '');
 }
+const hmUtc = ms => { const d = new Date(ms); return pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes()); };
+// Allowed mobile check-out window for the shift day, in company-time ms (compare with companyNow()). null = no limit.
+function checkoutWindow(td) {
+  const emp = S.me && S.me.employee, s = S.me && S.me.settings;
+  if (!emp || !td || !td.scheduled || emp.exempt_rules || !emp.end_time) return null;
+  const before = +s.checkout_before_end_max_min || 0, after = +s.checkout_after_end_max_min || 0;
+  if (!before && !after) return null;
+  const toMin = v => { const [h, m] = v.split(':').map(Number); return h * 60 + m; };
+  let end = Date.parse(td.work_date + 'T00:00:00Z') + toMin(emp.end_time) * 60000;
+  if (toMin(emp.end_time) <= toMin(emp.start_time)) end += 864e5;  // overnight shift
+  return { from: before ? end - before * 60000 : null, to: after ? end + after * 60000 : null };
+}
+// temporary exits of a report row: total, count and the times
+function breakCell(r) {
+  if (!r.break_count) return '—';
+  const times = r.breaks.map(b => `${esc(b.out.slice(11))}–${b.in ? esc(b.in.slice(11)) : '…'}`).join('، ');
+  return `${fmtDur(r.break_min)}${r.break_count > 1 ? ` <small class="muted">(×${r.break_count})</small>` : ''}<br><small class="muted" dir="ltr">${times}</small>`;
+}
 function longDate(d) {
   const loc = S.lang === 'ar' ? 'ar-SA-u-nu-latn-ca-gregory' : 'en-GB';
   return new Intl.DateTimeFormat(loc, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC' }).format(d);
@@ -564,7 +582,7 @@ function effectiveToday() {
   // when offline the cached state may belong to a finished earlier day
   const today = companyToday();
   if (td.work_date < today && (td.out || !td.in) && !navigator.onLine) {
-    return { work_date: today, in: null, out: null, scheduled: true, leave: null };
+    return { work_date: today, in: null, out: null, scheduled: true, leave: null, breaks: [], on_break: false };
   }
   return td;
 }
@@ -594,6 +612,10 @@ async function pagePunch(view) {
       <button class="btn-punch in" id="btn-in"><span class="big">${t('p.check_in')}</span><small id="in-sub"></small></button>
       <button class="btn-punch out" id="btn-out"><span class="big">${t('p.check_out')}</span><small id="out-sub"></small></button>
     </section>
+    ${S.me.settings.breaks_enabled === '1' ? `<section class="punch-buttons breaks">
+      <button class="btn-punch bout" id="btn-bout"><span class="big">${t('p.break_out')}</span><small id="bout-sub"></small></button>
+      <button class="btn-punch bin" id="btn-bin"><span class="big">${t('p.break_in')}</span><small id="bin-sub"></small></button>
+    </section>` : ''}
     <section class="card"><h3>${t('p.loc_title')}</h3>
       <div id="loc-status" class="loc-status idle">${t('p.loc.idle')}</div>
       <div id="punch-map" class="map" hidden></div></section>
@@ -615,6 +637,7 @@ async function pagePunch(view) {
   }
   $('#btn-in').onclick = () => doPunch('in');
   $('#btn-out').onclick = () => doPunch('out');
+  if ($('#btn-bout')) { $('#btn-bout').onclick = () => doPunch('break_out'); $('#btn-bin').onclick = () => doPunch('break_in'); }
   updatePunchUI();
   if (lastFix) showFix(lastFix);
 }
@@ -627,10 +650,28 @@ function updatePunchUI() {
   const qIn = recent.find(p => p.type === 'in'), qOut = recent.find(p => p.type === 'out');
   const hasIn = !!(td && td.in) || !!qIn, hasOut = !!(td && td.out) || !!qOut;
   const noShift = !emp.shift_id;
+  // exits: the server's list plus any still waiting in the offline queue
+  const brk = [...((td && td.breaks) || []), ...recent.filter(p => p.type.startsWith('break_'))];
+  const lastBrk = brk[brk.length - 1];
+  const onBreak = !!lastBrk && lastBrk.type === 'break_out';
   $('#btn-in').disabled = noShift || hasIn;
-  $('#btn-out').disabled = noShift || !hasIn || hasOut;
+  $('#btn-out').disabled = noShift || !hasIn || hasOut || onBreak;
   $('#in-sub').textContent = td && td.in ? t('p.in_at', { t: fmtT(td.in.punch_time) }) : (qIn ? t('p.pending') : '');
-  $('#out-sub').textContent = td && td.out ? t('p.out_at', { t: fmtT(td.out.punch_time) }) : (qOut ? t('p.pending') : '');
+  let outSub = td && td.out ? t('p.out_at', { t: fmtT(td.out.punch_time) }) : (qOut ? t('p.pending') : '');
+  if (!outSub && hasIn && onBreak) outSub = t('p.return_first');
+  else if (!outSub && hasIn) {
+    const w = checkoutWindow(td);
+    if (w) outSub = w.from && w.to ? t('p.out_window', { a: hmUtc(w.from), b: hmUtc(w.to) })
+      : w.from ? t('p.out_from', { a: hmUtc(w.from) }) : t('p.out_until', { b: hmUtc(w.to) });
+  }
+  $('#out-sub').textContent = outSub;
+  if ($('#btn-bout')) {
+    $('#btn-bout').disabled = noShift || !hasIn || hasOut || onBreak;
+    $('#btn-bin').disabled = !onBreak || hasOut;
+    const exits = brk.filter(p => p.type === 'break_out').length;
+    $('#bout-sub').textContent = exits ? t('p.exits_n', { n: exits }) : '';
+    $('#bin-sub').textContent = onBreak ? t('p.out_since', { t: fmtT(lastBrk.punch_time || lastBrk.client_time) }) : '';
+  }
 
   const notes = [];
   if (noShift) notes.push(`<div class="banner warn">${t('p.no_shift')}</div>`);
@@ -655,10 +696,11 @@ function updatePunchUI() {
       </span>
       ${p.lat != null ? `<button class="btn sm ghost" data-map="${esc(p.uuid)}">${t('c.view_map')}</button>` : ''}</div>`;
   if (td && td.in) ops.push(opRow(td.in));
+  ((td && td.breaks) || []).forEach(p => ops.push(opRow(p)));
   if (td && td.out) ops.push(opRow(td.out));
   recent.forEach(p => ops.push(opRow(p, true)));
   $('#ops').innerHTML = ops.length ? ops.join('') : `<div class="empty">${t('p.no_ops')}</div>`;
-  const all = [td && td.in, td && td.out, ...recent].filter(Boolean);
+  const all = [td && td.in, ...((td && td.breaks) || []), td && td.out, ...recent].filter(Boolean);
   $$('[data-map]', $('#ops')).forEach(b => {
     b.onclick = () => {
       const p = all.find(x => x.uuid === b.dataset.map);
@@ -729,10 +771,15 @@ async function doPunch(type) {
   if (punching) return;
   punching = true;
   const emp = S.me.employee;
-  const btns = [$('#btn-in'), $('#btn-out')];
+  const btns = ['#btn-in', '#btn-out', '#btn-bout', '#btn-bin'].map(s => $(s)).filter(Boolean);
   btns.forEach(b => { b.disabled = true; });
-  btns[type === 'in' ? 0 : 1].classList.add('busy');
+  ({ in: $('#btn-in'), out: $('#btn-out'), break_out: $('#btn-bout'), break_in: $('#btn-bin') })[type].classList.add('busy');
   try {
+    if (type === 'out') {  // same window the server enforces; checked here too so an offline punch is not queued in vain
+      const w = checkoutWindow(effectiveToday()), now = companyNow().getTime();
+      if (w && w.from && now < w.from) { toast(t('err.checkout_too_early', { time: hmUtc(w.from) }), 'err', 8000); return; }
+      if (w && w.to && now > w.to) { toast(t('err.checkout_too_late', { time: hmUtc(w.to) }), 'err', 9000); return; }
+    }
     setLoc('busy', `<span class="spinner"></span> ${t('p.loc.locating')}`);
     let pos = null, locErr = null;
     try { pos = await getPosition(); } catch (e) { locErr = e.code; }
@@ -778,7 +825,7 @@ async function doPunch(type) {
       const res = await api('POST', '/api/punch', p);
       S.me.today = res.today;
       ls.set('att_me', S.me);
-      toast(t(type === 'in' ? 'p.ok_in' : 'p.ok_out', { t: fmtT(res.punch.punch_time) }), 'ok', 6000);
+      toast(t('p.ok_' + type, { t: fmtT(res.punch.punch_time) }), 'ok', 6000);
     } catch (e) {
       if (e.code === 'network') queueIt();
       else toast(errText(e), 'err', 8000);
@@ -802,6 +849,7 @@ async function pageHistory(view) {
     { label: t('r.in'), html: r => rowTime(r.in_time, r.date) },
     { label: t('r.out'), html: r => rowTime(r.out_time, r.date) },
     { label: t('r.late'), html: r => fmtMin(r.late_min) },
+    { label: t('r.breaks'), html: breakCell },
     { label: t('r.work'), html: r => fmtDur(r.work_min) },
     { label: t('r.gps'), html: r => (r.in_gps || r.out_gps) ? `<button class="btn sm ghost" data-g="${esc(r.date)}">${t('c.view_map')}</button>` : '—' },
   ], data.items);
@@ -894,6 +942,7 @@ async function pageDaily(view) {
       { label: t('f.status'), html: r => badge(r.status) + ' ' + flagBadges(r) + (r.leave_note ? `<br><small class="muted">${esc(r.leave_note)}</small>` : '') },
       { label: t('r.late'), html: r => fmtMin(r.late_min) },
       { label: t('r.early'), html: r => fmtMin(r.early_min) },
+      { label: t('r.breaks'), html: breakCell },
       { label: t('r.work'), html: r => fmtDur(r.work_min) },
       { label: t('r.ot'), html: r => fmtDur(r.overtime_min) },
       { label: t('r.gps'), cls: 'no-print', html: showGps },
@@ -959,6 +1008,7 @@ async function pageMonthly(view) {
     { label: t('r.no_checkout_days'), html: r => r.no_checkout_days },
     { label: t('r.work_hours'), html: r => fmtH(r.work_min) },
     { label: t('r.ot_hours'), html: r => fmtH(r.overtime_min) },
+    { label: t('r.break_hours'), html: r => fmtH(r.break_min) },
     { label: t('r.rate'), html: r => r.attendance_rate == null ? '—' : `<span class="rate" style="--p:${r.attendance_rate}">${r.attendance_rate}%</span>` },
   ];
   const load = async () => {
@@ -1035,6 +1085,7 @@ async function pageAttList(view) {
     { label: t('f.status'), html: r => r._cls ? r._sum : badge(r.status) + ' ' + flagBadges(r) },
     { label: t('r.late'), html: r => fmtMin(r.late_min) },
     { label: t('r.early'), html: r => fmtMin(r.early_min) },
+    { label: t('r.breaks'), html: r => r._cls ? fmtDur(r.break_min) : breakCell(r) },
     { label: t('r.work'), html: r => fmtDur(r.work_min) },
     { label: t('r.ot'), html: r => fmtDur(r.overtime_min) },
     { label: t('pl.sign'), cls: 'sign-col', html: () => '' },
@@ -1047,7 +1098,8 @@ async function pageAttList(view) {
     const late = rows.filter(r => r.flags.includes('late')).length;
     return { _cls: 'total-row', date: '', emp_no: '', [labelKey + '_ar']: t('c.total'), [labelKey + '_en']: t('c.total'),
       _sum: `${t('r.present_days')}: ${present} • ${t('r.absent_days')}: ${absent} • ${t('r.late_days')}: ${late}`,
-      late_min: sum('late_min'), early_min: sum('early_min'), work_min: sum('work_min'), overtime_min: sum('overtime_min'), flags: [] };
+      late_min: sum('late_min'), early_min: sum('early_min'), work_min: sum('work_min'), overtime_min: sum('overtime_min'),
+      break_min: sum('break_min'), flags: [] };
   };
   const groupBy = (rows, key) => {
     const m = new Map();
@@ -1129,7 +1181,7 @@ async function pagePunches(view) {
     $('#r-tbl').innerHTML = table([
       { label: t('f.work_date'), html: r => `<span dir="ltr">${esc(r.work_date)}</span>` },
       { label: t('f.employee_id'), html: r => `<b>${esc(nm(r, 'emp'))}</b><br><small class="muted">${esc(r.emp_no)}</small>` },
-      { label: t('f.type'), html: r => `<span class="badge ${r.type === 'in' ? 'st-present' : 'st-working'}">${t('rec.type.' + r.type)}</span>` },
+      { label: t('f.type'), html: r => `<span class="badge ${({ in: 'st-present', out: 'st-working', break_out: 'st-early_leave', break_in: 'st-mission' })[r.type] || ''}">${t('rec.type.' + r.type)}</span>` },
       { label: t('f.time'), html: r => `<span dir="ltr">${fmtDT(r.punch_time)}</span>` },
       { label: t('f.source'), html: r => `${t('rec.src.' + r.source)}${r.is_offline ? ` <span class="badge fl">${t('rec.offline')}</span><br><small class="muted">${t('p.synced', { t: fmtDT(r.synced_at) })}</small>` : ''}${r.note ? `<br><small class="muted">${esc(r.note)}</small>` : ''}` },
       { label: t('rec.accuracy'), html: r => r.accuracy != null ? `±${Math.round(r.accuracy)} m` : '—' },
@@ -1176,7 +1228,7 @@ async function pagePunches(view) {
     $('#add').onclick = async () => {
       const fields = [
         { key: 'employee_id', type: 'select', required: true, options: () => optEmps(), full: true },
-        { key: 'type', type: 'select', required: true, blank: false, options: () => [['in', t('rec.type.in')], ['out', t('rec.type.out')]] },
+        { key: 'type', type: 'select', required: true, blank: false, options: () => ['in', 'out', 'break_out', 'break_in'].map(k => [k, t('rec.type.' + k)]) },
         { key: 'work_date', type: 'date', required: true },
         { key: 'time', type: 'datetime-local', required: true, hint: t('rec.time_hint') },
         { key: 'reason', label: t('c.reason'), type: 'textarea', required: true, hint: t('c.reason_hint') },
@@ -1374,7 +1426,8 @@ async function pageSettings(view) {
   const { settings: s } = await api('GET', '/api/settings');
   const groups = [
     ['s.company', [['company_ar', 'text'], ['company_en', 'text'], ['utc_offset_min', 'number']]],
-    ['s.rules', [['late_enabled', 'check'], ['early_enabled', 'check'], ['overtime_enabled', 'check'], ['absent_if_late_over_min', 'number'], ['no_checkout_after_min', 'number']]],
+    ['s.rules', [['late_enabled', 'check'], ['early_enabled', 'check'], ['overtime_enabled', 'check'], ['absent_if_late_over_min', 'number'], ['no_checkout_after_min', 'number'],
+      ['checkout_before_end_max_min', 'number'], ['checkout_after_end_max_min', 'number'], ['breaks_enabled', 'check']]],
     ['s.gps', [['require_gps', 'check'], ['max_accuracy_m', 'number'], ['max_offline_hours', 'number']]],
   ];
   const fields = groups.flatMap(([, fs]) => fs.map(([key, type]) => ({ key, type, label: t('s.' + key), dir: key === 'company_en' ? 'ltr' : undefined })));
@@ -1421,7 +1474,7 @@ async function pageSettings(view) {
 // ------------------------------------------------------------------ audit log
 const auditState = { page: 1, q: '', action: '', entity: '', from: '', to: '' };
 async function pageAudit(view) {
-  const actions = ['login', 'logout', 'login_failed', 'create', 'update', 'delete', 'punch_in', 'punch_out', 'punch_rejected', 'export', 'backup', 'backup_download', 'password_changed'];
+  const actions = ['login', 'logout', 'login_failed', 'create', 'update', 'delete', 'punch_in', 'punch_out', 'punch_break_out', 'punch_break_in', 'punch_rejected', 'export', 'backup', 'backup_download', 'password_changed'];
   const ents = ['employees', 'employee', 'shifts', 'locations', 'departments', 'leaves', 'users', 'user', 'punches', 'punch', 'settings', 'backup', 'report_daily', 'report_monthly', 'report_attendance'];
   view.innerHTML = `<div class="page-h"><h2>${t('a.title')}</h2></div>
     <div class="toolbar card">

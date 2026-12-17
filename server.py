@@ -84,6 +84,9 @@ DEFAULT_SETTINGS = {
     'max_accuracy_m': '150',
     'max_offline_hours': '72',
     'no_checkout_after_min': '120',   # minutes after shift end before "did not check out" is flagged
+    'checkout_before_end_max_min': '120',  # earliest mobile check-out: N min before shift end (0 = no limit)
+    'checkout_after_end_max_min': '120',   # latest mobile check-out: N min after shift end (0 = no limit)
+    'breaks_enabled': '1',            # temporary exit / return during the shift
     'backup_keep': '14',
 }
 SETTING_KINDS = {
@@ -91,7 +94,10 @@ SETTING_KINDS = {
     'late_enabled': 'bool', 'early_enabled': 'bool', 'overtime_enabled': 'bool',
     'absent_if_late_over_min': 'int!', 'require_gps': 'bool', 'max_accuracy_m': 'int!',
     'max_offline_hours': 'int!', 'no_checkout_after_min': 'int!', 'backup_keep': 'int!',
+    'checkout_before_end_max_min': 'int!', 'checkout_after_end_max_min': 'int!', 'breaks_enabled': 'bool',
 }
+BREAK_TYPES = ('break_out', 'break_in')
+PUNCH_TYPES = ('in', 'out') + BREAK_TYPES
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS departments(
@@ -131,7 +137,7 @@ CREATE TABLE IF NOT EXISTS punches(
   synced_at TEXT NOT NULL, is_offline INTEGER NOT NULL DEFAULT 0,
   lat REAL, lng REAL, accuracy REAL, address TEXT, distance_m REAL, in_fence INTEGER,
   source TEXT NOT NULL DEFAULT 'mobile', device TEXT, note TEXT, location_id INTEGER);
-CREATE UNIQUE INDEX IF NOT EXISTS ux_punch_day ON punches(employee_id, work_date, type);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_punch_inout ON punches(employee_id, work_date, type) WHERE type IN ('in', 'out');
 CREATE INDEX IF NOT EXISTS ix_punch_date ON punches(work_date);
 CREATE INDEX IF NOT EXISTS ix_punch_time ON punches(employee_id, punch_time);
 CREATE TABLE IF NOT EXISTS audit_log(
@@ -716,14 +722,17 @@ def today_state(db, emp, st):
     now = now_utc()
     oc = open_checkin(db, emp['id'], now)
     wd = oc['work_date'] if oc else default_work_date(emp, to_local(now, st)).isoformat()
-    ps = {p['type']: punch_public(p) for p in
-          db.execute('SELECT * FROM punches WHERE employee_id=? AND work_date=?', (emp['id'], wd))}
+    rows = db.execute('SELECT * FROM punches WHERE employee_id=? AND work_date=? ORDER BY punch_time, id',
+                      (emp['id'], wd)).fetchall()
+    ps = {p['type']: punch_public(p) for p in rows if p['type'] in ('in', 'out')}
+    breaks = [punch_public(p) for p in rows if p['type'] in BREAK_TYPES]
     d = date.fromisoformat(wd)
     scheduled = str(js_weekday(d)) in (emp['work_days'] or '').split(',')
     leave = db.execute('SELECT type, note FROM leaves WHERE employee_id=? AND start_date<=? AND end_date>=?',
                        (emp['id'], wd, wd)).fetchone()
     return {'work_date': wd, 'in': ps.get('in'), 'out': ps.get('out'), 'scheduled': scheduled,
-            'leave': dict(leave) if leave else None}
+            'leave': dict(leave) if leave else None, 'breaks': breaks,
+            'on_break': bool(breaks) and breaks[-1]['type'] == 'break_out'}
 
 
 @route('GET', '/api/me', 'any')
@@ -735,7 +744,8 @@ def api_me(ctx):
         'employee': emp,
         'today': today_state(ctx.db, emp, st),
         'settings': {k: st[k] for k in ('company_ar', 'company_en', 'require_gps', 'max_accuracy_m',
-                                        'utc_offset_min', 'max_offline_hours')},
+                                        'utc_offset_min', 'max_offline_hours', 'breaks_enabled',
+                                        'checkout_before_end_max_min', 'checkout_after_end_max_min')},
         'server_time': iso(now_utc()),
     }
 
@@ -776,6 +786,21 @@ def reject(ctx, emp_id, code, **params):
     raise ApiError(422, code, **params)
 
 
+def check_checkout_window(ctx, emp, work_date, punch_time):
+    """Mobile check-out is accepted only from N min before to M min after the shift end (settings)."""
+    st = ctx.st
+    before, after = ival(st, 'checkout_before_end_max_min'), ival(st, 'checkout_after_end_max_min')
+    d = date.fromisoformat(work_date)
+    if not (before or after) or emp['exempt_rules'] or str(js_weekday(d)) not in (emp['work_days'] or '').split(','):
+        return  # no limits on days off or for employees exempt from attendance rules
+    end = shift_window(emp, d)[1]
+    at = to_local(punch_time, st)
+    if before and at < end - timedelta(minutes=before):
+        reject(ctx, emp['id'], 'checkout_too_early', time=(end - timedelta(minutes=before)).strftime('%H:%M'))
+    if after and at > end + timedelta(minutes=after):
+        reject(ctx, emp['id'], 'checkout_too_late', time=(end + timedelta(minutes=after)).strftime('%H:%M'))
+
+
 @route('POST', '/api/punch', 'any')
 def api_punch(ctx):
     b, db, st = ctx.body, ctx.db, ctx.st
@@ -783,7 +808,7 @@ def api_punch(ctx):
     if not emp_id:
         raise ApiError(400, 'no_employee')
     typ = b.get('type')
-    if typ not in ('in', 'out'):
+    if typ not in PUNCH_TYPES:
         raise ApiError(400, 'invalid', field='type')
     puuid = str(b.get('uuid') or uuid.uuid4())[:64]
     dup = db.execute('SELECT * FROM punches WHERE uuid=?', (puuid,)).fetchone()
@@ -798,6 +823,8 @@ def api_punch(ctx):
         reject(ctx, emp_id, 'employee_inactive')
     if not emp['shift_id']:
         reject(ctx, emp_id, 'no_shift')
+    if typ in BREAK_TYPES and not ival(st, 'breaks_enabled'):
+        reject(ctx, emp_id, 'breaks_disabled')
 
     now = now_utc()
     offline = bool(b.get('offline'))
@@ -840,7 +867,7 @@ def api_punch(ctx):
         if not in_fence:
             reject(ctx, emp_id, 'out_of_fence', distance=round(distance), radius=site['radius_m'])
 
-    if typ == 'out':
+    if typ == 'out' or typ in BREAK_TYPES:
         oc = open_checkin(db, emp_id, punch_time)
         if oc:
             work_date = oc['work_date']
@@ -850,6 +877,17 @@ def api_punch(ctx):
                           (emp_id, wd)).fetchone():
                 reject(ctx, emp_id, 'already_checked_out')
             reject(ctx, emp_id, 'no_check_in')
+        last = db.execute("SELECT type FROM punches WHERE employee_id=? AND work_date=? AND type IN (?,?)"
+                          " ORDER BY punch_time DESC, id DESC LIMIT 1", (emp_id, work_date) + BREAK_TYPES).fetchone()
+        on_break = bool(last) and last['type'] == 'break_out'
+        if typ == 'break_out' and on_break:
+            reject(ctx, emp_id, 'already_on_break')
+        if typ == 'break_in' and not on_break:
+            reject(ctx, emp_id, 'not_on_break')
+        if typ == 'out':
+            if on_break:
+                reject(ctx, emp_id, 'on_break')
+            check_checkout_window(ctx, emp, work_date, punch_time)
     else:
         work_date = default_work_date(emp, to_local(punch_time, st)).isoformat()
         if db.execute("SELECT 1 FROM punches WHERE employee_id=? AND work_date=? AND type='in'",
@@ -1353,7 +1391,15 @@ def need_reason(ctx):
 
 
 def check_punch_order(db, emp_id, work_date, typ, pt_iso, exclude_id=0):
-    """A check-out may not be earlier than the check-in of the same shift day (and vice versa)."""
+    """A check-out may not be earlier than the check-in of the same shift day (and vice versa);
+    an exit/return must lie between them."""
+    if typ in BREAK_TYPES:
+        ends = {r['type']: r['punch_time'] for r in db.execute(
+            "SELECT type, punch_time FROM punches WHERE employee_id=? AND work_date=? AND type IN ('in','out')",
+            (emp_id, work_date))}
+        if ('in' in ends and pt_iso < ends['in']) or ('out' in ends and pt_iso > ends['out']):
+            raise ApiError(400, 'invalid', field='time')
+        return
     other = db.execute('SELECT punch_time FROM punches WHERE employee_id=? AND work_date=? AND type=? AND id<>?',
                        (emp_id, work_date, 'out' if typ == 'in' else 'in', exclude_id)).fetchone()
     if other and ((typ == 'in' and pt_iso > other['punch_time']) or (typ == 'out' and pt_iso < other['punch_time'])):
@@ -1372,7 +1418,7 @@ def api_punch_manual(ctx):
     b = ctx.body
     reason = need_reason(ctx)
     emp_id = coerce('ref:employees!', b.get('employee_id'), 'employee_id', ctx.db)
-    typ = coerce('enum:in,out!', b.get('type'), 'type')
+    typ = coerce('enum:' + ','.join(PUNCH_TYPES) + '!', b.get('type'), 'type')
     wd = coerce('date!', b.get('work_date'), 'work_date')
     pt = local_input_to_utc(ctx, b.get('time'), 'time')
     check_punch_order(ctx.db, emp_id, wd, typ, iso(pt))
@@ -1428,7 +1474,7 @@ def gps_info(p):
             'distance_m': p['distance_m'], 'in_fence': p['in_fence']} if p['lat'] is not None else None
 
 
-def compute_day(emp, shift, d, pin, pout, leave, st, now_l, gps):
+def compute_day(emp, shift, d, pin, pout, leave, st, now_l, gps, brk=()):
     scheduled = bool(shift) and str(js_weekday(d)) in shift['work_days'].split(',')
     if not (scheduled or pin or pout):
         return None
@@ -1443,6 +1489,7 @@ def compute_day(emp, shift, d, pin, pout, leave, st, now_l, gps):
         'in_offline': bool(pin and pin['is_offline']), 'out_offline': bool(pout and pout['is_offline']),
         'in_source': pin['source'] if pin else None, 'out_source': pout['source'] if pout else None,
         'leave_note': leave['note'] if leave else None,
+        'break_min': 0, 'break_count': 0, 'breaks': [],
     }
     if gps:
         row['in_gps'] = gps_info(pin) if pin else None
@@ -1453,8 +1500,22 @@ def compute_day(emp, shift, d, pin, pout, leave, st, now_l, gps):
     row['out_time'] = out_l.strftime('%Y-%m-%d %H:%M') if out_l else None
     flags = row['flags']
     start, end = shift_window(shift, d) if shift else (None, None)
+    spans = []  # [exit, return] in local time; return is None while still out
+    for p in brk:
+        t_l = to_local(parse_iso(p['punch_time']), st)
+        if p['type'] == 'break_out':
+            spans.append([t_l, None])
+        elif spans and spans[-1][1] is None:
+            spans[-1][1] = t_l
+    row['break_count'] = len(spans)
+    row['break_min'] = sum(mins((b or out_l) - a) for a, b in spans if b or out_l)
+    row['breaks'] = [{'out': a.strftime('%Y-%m-%d %H:%M'), 'in': b.strftime('%Y-%m-%d %H:%M') if b else None}
+                     for a, b in spans]
+    if spans and spans[-1][1] is None and not out_l:
+        flags.append('on_break')
     if in_l and out_l:
-        row['work_min'] = max(0, mins(out_l - in_l) - (shift['break_min'] if shift else 0))
+        # the shift's break allowance covers exits up to that length; longer exits reduce the work time
+        row['work_min'] = max(0, mins(out_l - in_l) - max(shift['break_min'] if shift else 0, row['break_min']))
 
     if leave:
         row['status'] = leave['type']
@@ -1534,9 +1595,14 @@ def report_rows(db, st, d1, d2, scope, department_id=None, shift_id=None, employ
     ids = {e['id'] for e in emps}
     shifts = {r['id']: dict(r) for r in db.execute('SELECT * FROM shifts')}
     punches = {}
-    for p in db.execute('SELECT * FROM punches WHERE work_date BETWEEN ? AND ?', (d1.isoformat(), d2.isoformat())):
+    for p in db.execute('SELECT * FROM punches WHERE work_date BETWEEN ? AND ? ORDER BY punch_time, id',
+                        (d1.isoformat(), d2.isoformat())):
         if p['employee_id'] in ids:
-            punches.setdefault((p['employee_id'], p['work_date']), {})[p['type']] = p
+            day = punches.setdefault((p['employee_id'], p['work_date']), {})
+            if p['type'] in BREAK_TYPES:
+                day.setdefault('breaks', []).append(p)
+            else:
+                day[p['type']] = p
     leaves = {}
     for lv in db.execute('SELECT * FROM leaves WHERE end_date>=? AND start_date<=? ORDER BY id',
                          (d1.isoformat(), d2.isoformat())):
@@ -1548,7 +1614,8 @@ def report_rows(db, st, d1, d2, scope, department_id=None, shift_id=None, employ
         for e in emps:
             pp = punches.get((e['id'], ds), {})
             lv = next((x for x in leaves.get(e['id'], []) if x['start_date'] <= ds <= x['end_date']), None)
-            r = compute_day(e, shifts.get(e['shift_id']), d, pp.get('in'), pp.get('out'), lv, st, now_l, gps)
+            r = compute_day(e, shifts.get(e['shift_id']), d, pp.get('in'), pp.get('out'), lv, st, now_l, gps,
+                            pp.get('breaks', ()))
             if r:
                 rows.append(r)
     return rows
@@ -1556,7 +1623,7 @@ def report_rows(db, st, d1, d2, scope, department_id=None, shift_id=None, employ
 
 COUNTERS = ('scheduled_days', 'present_days', 'absent_days', 'late_days', 'late_min', 'early_days', 'early_min',
             'leave_days', 'mission_days', 'exempt_days', 'no_checkout_days', 'offday_days', 'work_min',
-            'overtime_min')
+            'overtime_min', 'break_min')
 
 
 def add_row(acc, r):
@@ -1573,7 +1640,7 @@ def add_row(acc, r):
                       ('offday', 'offday_days')):
         if flag in r['flags']:
             acc[key] += 1
-    for k in ('late_min', 'early_min', 'work_min', 'overtime_min'):
+    for k in ('late_min', 'early_min', 'work_min', 'overtime_min', 'break_min'):
         acc[k] += r[k]
 
 
@@ -1749,9 +1816,10 @@ LABELS = {
         'no_checkout_days': 'بدون انصراف', 'work_hours': 'ساعات العمل', 'ot_hours': 'ساعات إضافية',
         'rate': 'نسبة الحضور %', 'employees': 'الموظفون', 'by_dept': 'حسب القسم', 'by_shift': 'حسب الوردية',
         'total': 'الإجمالي', 'absentees': 'المتغيبون', 'period': 'الفترة', 'sheet_emp': 'الموظفون',
+        'break_min': 'الخروج المؤقت (د)', 'break_hours': 'ساعات الخروج المؤقت',
         'flags': {'late': 'متأخر', 'early_leave': 'انصراف مبكر', 'no_checkout': 'لم يسجل الانصراف',
                   'offline': 'تسجيل دون اتصال', 'manual': 'معدّل يدويًا', 'offday': 'يوم راحة',
-                  'late_absent': 'غياب بسبب التأخير'},
+                  'late_absent': 'غياب بسبب التأخير', 'on_break': 'في خروج مؤقت'},
         'status_map': {'present': 'حاضر', 'late': 'متأخر', 'early_leave': 'انصرف مبكرًا', 'absent': 'غائب',
                        'leave': 'إجازة', 'mission': 'مهمة رسمية', 'exempt': 'مستثنى',
                        'no_checkout': 'لم يسجل الانصراف', 'working': 'على رأس العمل', 'not_yet': 'لم يحضر بعد',
@@ -1771,9 +1839,10 @@ LABELS = {
         'no_checkout_days': 'No check-out', 'work_hours': 'Work hours', 'ot_hours': 'Overtime hours',
         'rate': 'Attendance %', 'employees': 'Employees', 'by_dept': 'By department', 'by_shift': 'By shift',
         'total': 'Total', 'absentees': 'Absentees', 'period': 'Period', 'sheet_emp': 'Employees',
+        'break_min': 'Temporary exits (min)', 'break_hours': 'Temporary exit hours',
         'flags': {'late': 'Late', 'early_leave': 'Early leave', 'no_checkout': 'No check-out',
                   'offline': 'Offline punch', 'manual': 'Manually edited', 'offday': 'Day off',
-                  'late_absent': 'Absent (late)'},
+                  'late_absent': 'Absent (late)', 'on_break': 'Out on a temporary exit'},
         'status_map': {'present': 'Present', 'late': 'Late', 'early_leave': 'Left early', 'absent': 'Absent',
                        'leave': 'Leave', 'mission': 'Official mission', 'exempt': 'Exempt',
                        'no_checkout': 'No check-out', 'working': 'At work', 'not_yet': 'Not arrived yet',
@@ -1888,20 +1957,21 @@ def api_report_daily_xlsx(ctx):
     d, rows, summary = daily_data(ctx)
     company = ctx.st['company_' + lang]
     head = [L['emp_no'], L['name'], L['dept'], L['shift'], L['shift_time'], L['in'], L['out'], L['status'],
-            L['late_min'], L['early_min'], L['work'], L['ot'], L['in_gps'], L['out_gps'], L['notes']]
+            L['late_min'], L['early_min'], L['break_min'], L['work'], L['ot'], L['in_gps'], L['out_gps'], L['notes']]
     data = [[company], [f'{L["daily_title"]} — {d.isoformat()}'], [], head]
     rows.sort(key=lambda r: (r['shift_id'] or 0, r['emp_no']))
     for r in rows:
         data.append([r['emp_no'], r[n], r['dept_' + lang], r['shift_' + lang],
                      f'{r["shift_start"]} - {r["shift_end"]}' if r['shift_start'] else '',
                      (r['in_time'] or '')[11:], (r['out_time'] or '')[11:], L['status_map'].get(r['status'], r['status']),
-                     r['late_min'] or '', r['early_min'] or '', hours(r['work_min']) if r['work_min'] else '',
+                     r['late_min'] or '', r['early_min'] or '', r['break_min'] or '',
+                     hours(r['work_min']) if r['work_min'] else '',
                      hours(r['overtime_min']) if r['overtime_min'] else '',
                      gps_text(r.get('in_gps')), gps_text(r.get('out_gps')),
                      ' / '.join(L['flags'].get(f, f) for f in r['flags']) + (f' {r["leave_note"]}' if r['leave_note'] else '')])
     absent = [r for r in rows if r['status'] == 'absent']
     sheets = [{'name': L['daily_title'], 'rows': data, 'styles': {0: 2, 1: 2, 2: 0, 3: 1},
-               'widths': [13, 26, 18, 18, 14, 10, 10, 16, 11, 14, 11, 11, 30, 30, 30]}]
+               'widths': [13, 26, 18, 18, 14, 10, 10, 16, 11, 14, 14, 11, 11, 30, 30, 30]}]
     ab = [[f'{L["absentees"]} — {d.isoformat()}'], [], [L['name'], L['emp_no'], L['dept'], L['shift'], L['date']]]
     ab += [[r[n], r['emp_no'], r['dept_' + lang], r['shift_' + lang], r['date']] for r in absent]
     sheets.append({'name': L['absentees'], 'rows': ab, 'styles': {0: 2, 1: 0, 2: 1}, 'widths': [26, 13, 18, 18, 13]})
@@ -1920,12 +1990,12 @@ def api_report_monthly_xlsx(ctx):
     company = ctx.st['company_' + lang]
     cols = [L['scheduled_days'], L['present_days'], L['absent_days'], L['late_days'], L['late_total'],
             L['early_days'], L['leave_days'], L['mission_days'], L['exempt_days'], L['no_checkout_days'],
-            L['work_hours'], L['ot_hours'], L['rate']]
+            L['work_hours'], L['ot_hours'], L['break_hours'], L['rate']]
 
     def nums(a):
         return [a['scheduled_days'], a['present_days'], a['absent_days'], a['late_days'], a['late_min'],
                 a['early_days'], a['leave_days'], a['mission_days'], a['exempt_days'], a['no_checkout_days'],
-                hours(a['work_min']), hours(a['overtime_min']),
+                hours(a['work_min']), hours(a['overtime_min']), hours(a['break_min']),
                 a['attendance_rate'] if a['attendance_rate'] is not None else '']
     title = [[company], [f'{L["monthly_title"]} — {L["period"]}: {d1.isoformat()} / {d2.isoformat()}'], []]
     s1 = title + [[L['emp_no'], L['name'], L['dept'], L['shift']] + cols]
@@ -1961,14 +2031,15 @@ def api_report_attendance_xlsx(ctx):
     per_emp = group != 'employee'  # employee columns are redundant on a one-employee sheet
     head = [L['date']] + ([L['emp_no'], L['name'], L['dept']] if per_emp else []) + \
         ([L['shift']] if group == 'all' else []) + \
-        [L['in'], L['out'], L['status'], L['late_min'], L['early_min'], L['work'], L['ot'], L['notes']]
-    widths = [12] + ([13, 26, 18] if per_emp else []) + ([18] if group == 'all' else []) + [10, 10, 16, 11, 14, 11, 11, 30]
+        [L['in'], L['out'], L['status'], L['late_min'], L['early_min'], L['break_min'], L['work'], L['ot'], L['notes']]
+    widths = [12] + ([13, 26, 18] if per_emp else []) + ([18] if group == 'all' else []) + [10, 10, 16, 11, 14, 14, 11, 11, 30]
 
     def line(r):
         return [r['date']] + ([r['emp_no'], r[n], r['dept_' + lang]] if per_emp else []) + \
             ([r['shift_' + lang]] if group == 'all' else []) + \
             [(r['in_time'] or '')[11:], (r['out_time'] or '')[11:], L['status_map'].get(r['status'], r['status']),
-             r['late_min'] or '', r['early_min'] or '', hours(r['work_min']) if r['work_min'] else '',
+             r['late_min'] or '', r['early_min'] or '', r['break_min'] or '',
+             hours(r['work_min']) if r['work_min'] else '',
              hours(r['overtime_min']) if r['overtime_min'] else '',
              (' / '.join(L['flags'].get(f, f) for f in r['flags'] if f != r['status'])
               + (f' {r["leave_note"]}' if r['leave_note'] else '')).strip()]
@@ -1977,9 +2048,9 @@ def api_report_attendance_xlsx(ctx):
         present = sum(1 for r in rs if r['in_time'] and r['status'] not in ('leave', 'mission', 'exempt', 'absent'))
         absent = sum(1 for r in rs if r['status'] == 'absent')
         late = sum(1 for r in rs if 'late' in r['flags'])
-        lead = [L['total']] + [''] * (len(head) - 9)
+        lead = [L['total']] + [''] * (len(head) - 10)
         return lead + ['', '', f'{L["present_days"]}: {present} • {L["absent_days"]}: {absent} • {L["late_days"]}: {late}',
-                       sum(r['late_min'] for r in rs), sum(r['early_min'] for r in rs),
+                       sum(r['late_min'] for r in rs), sum(r['early_min'] for r in rs), sum(r['break_min'] for r in rs),
                        hours(sum(r['work_min'] for r in rs)), hours(sum(r['overtime_min'] for r in rs)), '']
 
     def sheet(name, title, info, rs):
@@ -2192,6 +2263,7 @@ def init_db(demo=True):
             if stmt.strip():
                 db.execute(stmt)
         db.execute('CREATE UNIQUE INDEX IF NOT EXISTS ux_users_username_ci ON users(lower(username))')
+        db.execute('DROP INDEX IF EXISTS ux_punch_day')  # replaced by ux_punch_inout (allows several exits a day)
     else:
         os.makedirs(DATA_DIR, exist_ok=True)
         db = connect()
@@ -2201,6 +2273,7 @@ def init_db(demo=True):
                                 ('punches', 'location_id', 'INTEGER')):
             if col not in {r['name'] for r in db.execute(f'PRAGMA table_info({table})')}:
                 db.execute(f'ALTER TABLE {table} ADD COLUMN {col} {ddl}')
+        db.execute('DROP INDEX IF EXISTS ux_punch_day')  # replaced by ux_punch_inout (allows several exits a day)
     for k, v in DEFAULT_SETTINGS.items():
         db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING', (k, v))
     if not db.execute('SELECT COUNT(*) FROM users').fetchone()[0]:
