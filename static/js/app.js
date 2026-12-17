@@ -266,6 +266,45 @@ function printHead(title, sub) {
     <small>${t('r.generated', { t: fmtDT(new Date().toISOString()) })}</small></div>`;
 }
 
+// ------------------------------------------------------------------ PDF download (html2pdf.js, loaded on first use)
+const scriptCache = {};
+function loadScript(src, integrity) {
+  if (!scriptCache[src]) {
+    scriptCache[src] = new Promise((resolve, reject) => {
+      const el = document.createElement('script');
+      el.src = src; el.integrity = integrity; el.crossOrigin = 'anonymous';
+      el.onload = resolve;
+      el.onerror = () => { delete scriptCache[src]; el.remove(); reject(new Error('load')); };
+      document.head.appendChild(el);
+    });
+  }
+  return scriptCache[src];
+}
+const HTML2PDF = ['https://unpkg.com/html2pdf.js@0.10.2/dist/html2pdf.bundle.min.js',
+  'sha384-aBc0BOllaGWrQx51DYt978St/L7B+21jzNGc4N/jnGD0NxGwj8S/ftRgW0AkXIak'];
+// Saves `source` (its .print-group sections, one per page) as an A4 landscape PDF file.
+async function downloadPdf(source, filename) {
+  try { await loadScript(...HTML2PDF); } catch {
+    toast(t('pl.pdf_offline'), 'err');
+    window.print();
+    return;
+  }
+  const doc = document.createElement('div');
+  doc.className = 'pdf-render';
+  doc.dir = document.documentElement.dir;
+  doc.innerHTML = source.innerHTML;
+  $$('.no-print', doc).forEach(e => e.remove());
+  $$('.print-group', doc).forEach((g, i) => { if (i) g.classList.add('pdf-break'); });
+  await window.html2pdf().set({
+    margin: 8, filename,
+    image: { type: 'jpeg', quality: 0.95 },
+    // foreignObjectRendering: the browser draws the text itself, so Arabic keeps its shaping and spaces
+    html2canvas: { scale: 2, useCORS: true, backgroundColor: '#ffffff', foreignObjectRendering: true },
+    jsPDF: { unit: 'mm', format: 'a4', orientation: 'landscape' },
+    pagebreak: { mode: ['css', 'legacy'], before: '.pdf-break', avoid: ['tr', '.print-head', '.pg-info'] },
+  }).from(doc).save();
+}
+
 // ------------------------------------------------------------------ maps (Leaflet, online only)
 function makeMap(el, lat, lng, zoom = 16) {
   if (!window.L || !navigator.onLine) {
@@ -369,6 +408,7 @@ const ICON = {
   punches: 'M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8zm-1 7V3.5L18.5 9zM8 13h8v2H8zm0 4h8v2H8z',
   daily: 'M3 13h2v8H3zm4-5h2v13H7zm4 3h2v10h-2zm4-6h2v16h-2zm4 9h2v7h-2z',
   monthly: 'M5 9.2h3V19H5zM10.6 5h2.8v14h-2.8zm5.6 8H19v6h-2.8z',
+  attlist: 'M19 8H5a3 3 0 00-3 3v6h4v4h12v-4h4v-6a3 3 0 00-3-3zm-3 11H8v-5h8zm3-7a1 1 0 111-1 1 1 0 01-1 1zm-1-9H6v4h12z',
   users: 'M12 12a5 5 0 10-5-5 5 5 0 005 5zm0 2c-3.3 0-10 1.7-10 5v3h20v-3c0-3.3-6.7-5-10-5z',
   settings: 'M19.4 13a7.8 7.8 0 000-2l2.1-1.6-2-3.4-2.5 1a7.3 7.3 0 00-1.7-1L15 3.3h-4L10.6 6a7.3 7.3 0 00-1.7 1l-2.5-1-2 3.4L6.6 11a7.8 7.8 0 000 2l-2.2 1.6 2 3.4 2.5-1a7.3 7.3 0 001.7 1l.4 2.7h4l.4-2.7a7.3 7.3 0 001.7-1l2.5 1 2-3.4zM13 15.5A3.5 3.5 0 1116.5 12 3.5 3.5 0 0113 15.5z',
   audit: 'M12 1L3 5v6c0 5.6 3.8 10.7 9 12 5.2-1.3 9-6.4 9-12V5zm-2 16l-4-4 1.4-1.4 2.6 2.6 6.6-6.6L18 9z',
@@ -384,6 +424,7 @@ const PAGES = {
   punches: { group: 'main', ok: () => isRole(STAFF), render: pagePunches },
   daily: { group: 'reports', ok: () => isRole(STAFF), render: pageDaily },
   monthly: { group: 'reports', ok: () => isRole(STAFF), render: pageMonthly },
+  attlist: { group: 'reports', ok: () => isRole(STAFF), render: pageAttList },
   employees: { group: 'setup', ok: () => isRole(STAFF), render: crudPage('employees') },
   leaves: { group: 'setup', ok: () => isRole(STAFF), render: crudPage('leaves') },
   shifts: { group: 'setup', ok: () => isRole(ADMIN_HR), render: crudPage('shifts') },
@@ -961,6 +1002,109 @@ async function pageMonthly(view) {
   await load();
 }
 
+// ------------------------------------------------------------------ printable attendance list
+// group: 'all' = one list, 'employee' = one section (printed page) per employee, 'shift' = one per shift
+const attListState = { from: null, to: null, group: 'all', shift_id: '', department_id: '', employee_id: '', status: '', q: '' };
+async function pageAttList(view) {
+  await ensureLookups();
+  if (!attListState.from) { attListState.from = attListState.to = companyToday(); }
+  const stOpts = ['present', 'late', 'early_leave', 'absent', 'leave', 'mission', 'exempt', 'no_checkout', 'working', 'not_yet', 'offday'].map(k => [k, t('st.' + k)]);
+  const groupOpts = [['all', t('pl.g_all')], ['employee', t('pl.g_employee')], ['shift', t('pl.g_shift')]];
+  view.innerHTML = `<div class="page-h no-print"><h2>${t('pl.title')}</h2><div class="btns">
+      <a class="btn" id="xlsx">${t('c.export_xlsx')}</a><button class="btn" id="pdf">${t('pl.pdf')}</button>
+      <button class="btn primary" id="print">${t('c.print_pdf')}</button></div></div>
+    <div class="toolbar card no-print">
+      <label class="inline">${t('pl.group')} ${selectHtml('l-group', groupOpts, attListState.group)}</label>
+      <label class="inline">${t('c.from')} <input type="date" id="l-from" value="${esc(attListState.from)}"></label>
+      <label class="inline">${t('c.to')} <input type="date" id="l-to" value="${esc(attListState.to)}"></label>
+      ${selectHtml('l-shift', optShifts(), attListState.shift_id, `${t('f.shift')}: ${t('c.all')}`)}
+      ${selectHtml('l-dept', optDepts(), attListState.department_id, `${t('f.dept')}: ${t('c.all')}`)}
+      ${selectHtml('l-emp', optEmps(), attListState.employee_id, `${t('f.employee_id')}: ${t('c.all')}`)}
+      ${selectHtml('l-status', stOpts, attListState.status, `${t('f.status')}: ${t('c.all')}`)}
+      <input type="search" id="l-q" placeholder="${t('c.search')}" value="${esc(attListState.q)}">
+    </div><div id="l-out">${loading()}</div>`;
+  const params = () => new URLSearchParams(Object.entries(attListState).filter(([k, v]) => k !== 'group' && v !== '' && v != null));
+  const day = r => `<span dir="ltr" style="white-space:nowrap">${esc(r.date)}</span>`;
+  const colDate = { label: t('c.date'), html: day };
+  const colEmp = [{ label: t('f.emp_no'), html: r => esc(r.emp_no) }, { label: t('f.name'), html: r => `<b>${esc(nm(r))}</b>` },
+    { label: t('f.dept'), html: r => esc(nm(r, 'dept')) }];
+  const colShift = { label: t('f.shift'), html: r => esc(nm(r, 'shift')) };
+  const colTimes = [
+    { label: t('r.in'), html: r => r._cls ? '' : rowTime(r.in_time, r.date) },
+    { label: t('r.out'), html: r => r._cls ? '' : rowTime(r.out_time, r.date) },
+    { label: t('f.status'), html: r => r._cls ? r._sum : badge(r.status) + ' ' + flagBadges(r) },
+    { label: t('r.late'), html: r => fmtMin(r.late_min) },
+    { label: t('r.early'), html: r => fmtMin(r.early_min) },
+    { label: t('r.work'), html: r => fmtDur(r.work_min) },
+    { label: t('r.ot'), html: r => fmtDur(r.overtime_min) },
+    { label: t('pl.sign'), cls: 'sign-col', html: () => '' },
+  ];
+  // totals row appended to each table
+  const totalRow = (rows, labelKey) => {
+    const sum = k => rows.reduce((a, r) => a + (r[k] || 0), 0);
+    const present = rows.filter(r => r.in_time && !['leave', 'mission', 'exempt', 'absent'].includes(r.status)).length;
+    const absent = rows.filter(r => r.status === 'absent').length;
+    const late = rows.filter(r => r.flags.includes('late')).length;
+    return { _cls: 'total-row', date: '', emp_no: '', [labelKey + '_ar']: t('c.total'), [labelKey + '_en']: t('c.total'),
+      _sum: `${t('r.present_days')}: ${present} • ${t('r.absent_days')}: ${absent} • ${t('r.late_days')}: ${late}`,
+      late_min: sum('late_min'), early_min: sum('early_min'), work_min: sum('work_min'), overtime_min: sum('overtime_min'), flags: [] };
+  };
+  const groupBy = (rows, key) => {
+    const m = new Map();
+    rows.forEach(r => { const k = r[key] || 0; if (!m.has(k)) m.set(k, []); m.get(k).push(r); });
+    return [...m.values()];
+  };
+  const load = async () => {
+    $('#xlsx').href = '/api/reports/attendance.xlsx?' + params() + '&group=' + attListState.group + '&lang=' + S.lang;
+    const d = await api('GET', '/api/reports/attendance?' + params());
+    if (S.page !== 'attlist') return;
+    const ltr = s => '\u2066' + s + '\u2069';
+    const period = d.from === d.to ? ltr(d.from) : t('r.period', { a: ltr(d.from), b: ltr(d.to) });
+    const out = $('#l-out');
+    if (!d.rows.length) { out.innerHTML = `${printHead(t('pl.title'), period)}<div class="card empty">${t('c.no_data')}</div>`; return; }
+    const g = attListState.group;
+    if (g === 'employee') {
+      out.innerHTML = groupBy(d.rows, 'employee_id').map(rows => {
+        const r0 = rows[0];
+        return `<section class="card print-group">${printHead(t('pl.title_emp'), period)}
+          <div class="pg-info"><b>${esc(nm(r0))}</b><span>${t('f.emp_no')}: ${esc(r0.emp_no)}</span>
+          <span>${t('f.dept')}: ${esc(nm(r0, 'dept') || '—')}</span><span>${t('f.shift')}: ${esc(nm(r0, 'shift') || '—')}
+          <span dir="ltr" class="muted">${esc(r0.shift_start || '')} – ${esc(r0.shift_end || '')}</span></span></div>
+          ${table([{ ...colDate, html: r => r._cls ? `<b>${t('c.total')}</b>` : day(r) }, ...colTimes], rows.concat([totalRow(rows, 'name')]))}</section>`;
+      }).join('');
+    } else if (g === 'shift') {
+      out.innerHTML = groupBy(d.rows, 'shift_id').map(rows => {
+        const r0 = rows[0];
+        const emps = new Set(rows.map(r => r.employee_id)).size;
+        return `<section class="card print-group">${printHead(t('pl.title_shift'), period)}
+          <div class="pg-info"><b>${esc(nm(r0, 'shift') || t('c.none'))}</b>
+          <span dir="ltr" class="muted">${esc(r0.shift_start || '')} – ${esc(r0.shift_end || '')}</span>
+          <span>${t('r.employees')}: ${emps}</span></div>
+          ${table([colDate, ...colEmp, ...colTimes], rows.concat([totalRow(rows, 'name')]))}</section>`;
+      }).join('');
+    } else {
+      out.innerHTML = `<section class="card print-group">${printHead(t('pl.title'), period)}
+        ${table([colDate, ...colEmp, colShift, ...colTimes], d.rows.concat([totalRow(d.rows, 'name')]))}</section>`;
+    }
+  };
+  const reload = () => load().catch(err => toast(errText(err), 'err'));
+  const bind = (id, key) => { $(id).onchange = e => { attListState[key] = e.target.value; reload(); }; };
+  bind('#l-group', 'group'); bind('#l-from', 'from'); bind('#l-to', 'to'); bind('#l-shift', 'shift_id');
+  bind('#l-dept', 'department_id'); bind('#l-emp', 'employee_id'); bind('#l-status', 'status');
+  $('#l-q').addEventListener('input', debounce(e => { attListState.q = e.target.value.trim(); reload(); }));
+  $('#print').onclick = () => window.print();
+  $('#pdf').onclick = async e => {
+    const btn = e.currentTarget;
+    btn.disabled = true; btn.textContent = t('pl.pdf_busy');
+    try {
+      const { from, to, group } = attListState;
+      await downloadPdf($('#l-out'), `attendance-${group}-${from}_${to}.pdf`);
+    } catch (err) { toast(errText(err), 'err'); }
+    finally { btn.disabled = false; btn.textContent = t('pl.pdf'); }
+  };
+  await load();
+}
+
 // ------------------------------------------------------------------ punch records (review / correct)
 const recState = { from: null, to: null, employee_id: '', department_id: '', source: '', q: '', page: 1 };
 async function pagePunches(view) {
@@ -1278,7 +1422,7 @@ async function pageSettings(view) {
 const auditState = { page: 1, q: '', action: '', entity: '', from: '', to: '' };
 async function pageAudit(view) {
   const actions = ['login', 'logout', 'login_failed', 'create', 'update', 'delete', 'punch_in', 'punch_out', 'punch_rejected', 'export', 'backup', 'backup_download', 'password_changed'];
-  const ents = ['employees', 'employee', 'shifts', 'locations', 'departments', 'leaves', 'users', 'user', 'punches', 'punch', 'settings', 'backup', 'report_daily', 'report_monthly'];
+  const ents = ['employees', 'employee', 'shifts', 'locations', 'departments', 'leaves', 'users', 'user', 'punches', 'punch', 'settings', 'backup', 'report_daily', 'report_monthly', 'report_attendance'];
   view.innerHTML = `<div class="page-h"><h2>${t('a.title')}</h2></div>
     <div class="toolbar card">
       ${selectHtml('a-action', actions.map(a => [a, t('act.' + a)]), auditState.action, `${t('a.action')}: ${t('c.all')}`)}

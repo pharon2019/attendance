@@ -1656,6 +1656,27 @@ def api_report_monthly(ctx):
             'shifts': shifts, 'total': total}
 
 
+def attendance_data(ctx):
+    """Day-by-day attendance rows over a date range, for the printable attendance list."""
+    today = local_now(ctx.st).date()
+    d1 = ctx.qdate('from', today)
+    d2 = ctx.qdate('to', d1)
+    if d2 < d1:
+        raise ApiError(400, 'invalid', field='to')
+    rows = report_rows(ctx.db, ctx.st, d1, d2, ctx.scope_ids(), ctx.q('department_id'), ctx.q('shift_id'),
+                       ctx.q('employee_id'), (ctx.q('q') or '').strip() or None)
+    status = ctx.q('status')
+    if status:
+        rows = [r for r in rows if r['status'] == status or status in r['flags']]
+    return d1, d2, rows
+
+
+@route('GET', '/api/reports/attendance', STAFF)
+def api_report_attendance(ctx):
+    d1, d2, rows = attendance_data(ctx)
+    return {'from': d1.isoformat(), 'to': d2.isoformat(), 'rows': rows}
+
+
 @route('GET', '/api/dashboard', STAFF)
 def api_dashboard(ctx):
     st, db = ctx.st, ctx.db
@@ -1715,6 +1736,8 @@ def api_dashboard(ctx):
 
 LABELS = {
     'ar': {
+        'list_title': 'كشف حضور الموظفين', 'list_emp_title': 'كشف حضور موظف',
+        'list_shift_title': 'كشف حضور الوردية', 'sheet_list': 'كشف الحضور',
         'daily_title': 'التقرير اليومي', 'monthly_title': 'التقرير الشهري', 'date': 'التاريخ',
         'emp_no': 'الرقم الوظيفي', 'name': 'الاسم', 'dept': 'القسم', 'shift': 'الوردية',
         'shift_time': 'وقت الوردية', 'in': 'الحضور', 'out': 'الانصراف', 'status': 'الحالة',
@@ -1735,6 +1758,8 @@ LABELS = {
                        'offday': 'عمل في يوم راحة'},
     },
     'en': {
+        'list_title': 'Employee attendance list', 'list_emp_title': 'Employee attendance sheet',
+        'list_shift_title': 'Shift attendance sheet', 'sheet_list': 'Attendance',
         'daily_title': 'Daily Report', 'monthly_title': 'Monthly Report', 'date': 'Date',
         'emp_no': 'Employee No.', 'name': 'Name', 'dept': 'Department', 'shift': 'Shift',
         'shift_time': 'Shift time', 'in': 'Check-in', 'out': 'Check-out', 'status': 'Status',
@@ -1920,6 +1945,80 @@ def api_report_monthly_xlsx(ctx):
     return Raw(make_xlsx(sheets, lang == 'ar'),
                'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                f'monthly-{d1.isoformat()}_{d2.isoformat()}.xlsx')
+
+
+
+@route('GET', r'/api/reports/attendance\.xlsx', STAFF)
+def api_report_attendance_xlsx(ctx):
+    """Same rows as the print list; group=employee/shift gives one sheet per employee/shift."""
+    lang = 'en' if ctx.q('lang') == 'en' else 'ar'
+    L = LABELS[lang]
+    n = 'name_' + lang
+    group = ctx.q('group') if ctx.q('group') in ('employee', 'shift') else 'all'
+    d1, d2, rows = attendance_data(ctx)
+    company = ctx.st['company_' + lang]
+    period = d1.isoformat() if d1 == d2 else f'{d1.isoformat()} / {d2.isoformat()}'
+    per_emp = group != 'employee'  # employee columns are redundant on a one-employee sheet
+    head = [L['date']] + ([L['emp_no'], L['name'], L['dept']] if per_emp else []) + \
+        ([L['shift']] if group == 'all' else []) + \
+        [L['in'], L['out'], L['status'], L['late_min'], L['early_min'], L['work'], L['ot'], L['notes']]
+    widths = [12] + ([13, 26, 18] if per_emp else []) + ([18] if group == 'all' else []) + [10, 10, 16, 11, 14, 11, 11, 30]
+
+    def line(r):
+        return [r['date']] + ([r['emp_no'], r[n], r['dept_' + lang]] if per_emp else []) + \
+            ([r['shift_' + lang]] if group == 'all' else []) + \
+            [(r['in_time'] or '')[11:], (r['out_time'] or '')[11:], L['status_map'].get(r['status'], r['status']),
+             r['late_min'] or '', r['early_min'] or '', hours(r['work_min']) if r['work_min'] else '',
+             hours(r['overtime_min']) if r['overtime_min'] else '',
+             (' / '.join(L['flags'].get(f, f) for f in r['flags'] if f != r['status'])
+              + (f' {r["leave_note"]}' if r['leave_note'] else '')).strip()]
+
+    def total(rs):
+        present = sum(1 for r in rs if r['in_time'] and r['status'] not in ('leave', 'mission', 'exempt', 'absent'))
+        absent = sum(1 for r in rs if r['status'] == 'absent')
+        late = sum(1 for r in rs if 'late' in r['flags'])
+        lead = [L['total']] + [''] * (len(head) - 9)
+        return lead + ['', '', f'{L["present_days"]}: {present} • {L["absent_days"]}: {absent} • {L["late_days"]}: {late}',
+                       sum(r['late_min'] for r in rs), sum(r['early_min'] for r in rs),
+                       hours(sum(r['work_min'] for r in rs)), hours(sum(r['overtime_min'] for r in rs)), '']
+
+    def sheet(name, title, info, rs):
+        data = [[company], [f'{title} — {period}'], info, head] + [line(r) for r in rs] + [total(rs)]
+        return {'name': name, 'rows': data, 'styles': {0: 2, 1: 2, 2: 0, 3: 1, len(data) - 1: 4}, 'widths': widths}
+
+    def grouped(key):
+        g = {}
+        for r in rs_sorted:
+            g.setdefault(r[key] or 0, []).append(r)
+        return list(g.values())
+
+    rs_sorted = sorted(rows, key=lambda r: (r['date'], r['emp_no']))
+    if not rows:
+        sheets = [sheet(L['sheet_list'], L['list_title'], [], [])]
+    elif group == 'employee':
+        sheets = []
+        for rs in grouped('employee_id'):
+            r0 = rs[0]
+            info = [f'{L["name"]}: {r0[n]}', f'{L["emp_no"]}: {r0["emp_no"]}', f'{L["dept"]}: {r0["dept_" + lang] or "—"}',
+                    f'{L["shift"]}: {r0["shift_" + lang] or "—"}'
+                    + (f' ({r0["shift_start"]} - {r0["shift_end"]})' if r0['shift_start'] else '')]
+            sheets.append(sheet(f'{r0["emp_no"]} {r0[n]}', L['list_emp_title'], info, rs))
+    elif group == 'shift':
+        sheets = []
+        for rs in grouped('shift_id'):
+            r0 = rs[0]
+            info = [f'{L["shift"]}: {r0["shift_" + lang] or "—"}'
+                    + (f' ({r0["shift_start"]} - {r0["shift_end"]})' if r0['shift_start'] else ''),
+                    f'{L["employees"]}: {len({r["employee_id"] for r in rs})}']
+            sheets.append(sheet(r0['shift_' + lang] or '—', L['list_shift_title'], info, rs))
+    else:
+        sheets = [sheet(L['sheet_list'], L['list_title'], [], rs_sorted)]
+    ctx.audit('export', 'report_attendance', None,
+              {'from': d1.isoformat(), 'to': d2.isoformat(), 'group': group, 'format': 'xlsx'})
+    ctx.db.commit()
+    return Raw(make_xlsx(sheets, lang == 'ar'),
+               'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+               f'attendance-{group}-{d1.isoformat()}_{d2.isoformat()}.xlsx')
 
 
 # ---------------------------------------------------------------- HTTP handler
