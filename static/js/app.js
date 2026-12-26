@@ -423,6 +423,7 @@ const ICON = {
   locations: 'M12 2a7 7 0 00-7 7c0 5.3 7 13 7 13s7-7.7 7-13a7 7 0 00-7-7zm0 9.5A2.5 2.5 0 1114.5 9 2.5 2.5 0 0112 11.5z',
   departments: 'M3 21V7l9-4 9 4v14h-7v-6h-4v6z',
   leaves: 'M19 3h-1V1h-2v2H8V1H6v2H5a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2V5a2 2 0 00-2-2zm0 16H5V8h14zm-9-3l-3-3 1.4-1.4 1.6 1.6 4.6-4.6L16 10z',
+  weeklyoffs: 'M19 3h-1V1h-2v2H8V1H6v2H5a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2V5a2 2 0 00-2-2zm0 16H5V8h14zM7 10h5v5H7z',
   punches: 'M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8zm-1 7V3.5L18.5 9zM8 13h8v2H8zm0 4h8v2H8z',
   daily: 'M3 13h2v8H3zm4-5h2v13H7zm4 3h2v10h-2zm4-6h2v16h-2zm4 9h2v7h-2z',
   monthly: 'M5 9.2h3V19H5zM10.6 5h2.8v14h-2.8zm5.6 8H19v6h-2.8z',
@@ -445,6 +446,7 @@ const PAGES = {
   attlist: { group: 'reports', ok: () => isRole(STAFF), render: pageAttList },
   employees: { group: 'setup', ok: () => isRole(STAFF), render: crudPage('employees') },
   leaves: { group: 'setup', ok: () => isRole(STAFF), render: crudPage('leaves') },
+  weeklyoffs: { group: 'setup', ok: () => isRole(STAFF), render: pageWeeklyOffs },
   shifts: { group: 'setup', ok: () => isRole(ADMIN_HR), render: crudPage('shifts') },
   locations: { group: 'setup', ok: () => isRole(ADMIN_HR), render: crudPage('locations') },
   departments: { group: 'setup', ok: () => isRole(ADMIN_HR), render: crudPage('departments') },
@@ -602,6 +604,7 @@ async function pagePunch(view) {
       <div class="clock"><b id="clock-t" dir="ltr"></b><small id="clock-d"></small></div>
       ${emp.shift_id ? `<div class="shift-line">${icon('shifts')}<span>${t('p.your_shift')}: <b>${esc(nm(emp, 'shift'))}</b>
         <span dir="ltr">${esc(emp.start_time)} – ${esc(emp.end_time)}</span>${overnight ? ` <small class="tag">${t('overnight')}</small>` : ''}</span></div>` : ''}
+      <div id="off-line" class="shift-line" hidden></div>
       ${empSites(emp).length ? `<div class="shift-line">${icon('locations')}<span>${t('r.workplace')}: <b>${empSites(emp).map(s => esc(s.name)).join('، ')}</b></span></div>` : ''}
       <div id="day-notes"></div>
     </section>
@@ -682,6 +685,9 @@ function updatePunchUI() {
     if (hasIn && hasOut) notes.push(`<div class="banner ok">${t('p.done_today')}</div>`);
   }
   $('#day-notes').innerHTML = notes.join('');
+  const off = (S.me.today && S.me.today.off_days) || [];
+  $('#off-line').hidden = !off.length;
+  $('#off-line').innerHTML = `${icon('weeklyoffs')}<span>${t('p.your_off')}: <b>${off.map(d => t('days.short.' + d)).join('، ')}</b></span>`;
 
   const ops = [];
   const opRow = (p, pending) => `<div class="op ${p.type}">
@@ -1245,6 +1251,91 @@ async function pagePunches(view) {
   await load();
 }
 
+// ------------------------------------------------------------------ weekly days off (per employee, per month)
+const offState = { month: null, department_id: '', shift_id: '', q: '' };
+async function pageWeeklyOffs(view) {
+  await ensureLookups();
+  if (!offState.month) offState.month = companyToday().slice(0, 7);
+  const canEdit = isRole(ADMIN_HR);
+  view.innerHTML = `<div class="page-h"><h2>${t('nav.weeklyoffs')}</h2></div>
+    <div class="banner info">${t('wo.help')}</div>
+    <div class="toolbar card">
+      <label class="inline">${t('f.month')} <input type="month" id="w-month" min="2000-01" max="2099-12" required value="${esc(offState.month)}"></label>
+      ${selectHtml('w-dept', optDepts(), offState.department_id, `${t('f.dept')}: ${t('c.all')}`)}
+      ${selectHtml('w-shift', optShifts(), offState.shift_id, `${t('f.shift')}: ${t('c.all')}`)}
+      <input type="search" id="w-q" placeholder="${t('c.search')}" value="${esc(offState.q)}">
+    </div><div class="card" id="w-tbl">${loading()}</div>
+    ${canEdit ? `<div class="sticky-save"><button class="btn primary" id="w-save" disabled>${t('c.save')}</button></div>` : ''}`;
+  let items = [];
+  const changed = new Map();  // employee_id -> chosen days, not saved yet
+  const daysOf = r => changed.has(r.employee_id) ? changed.get(r.employee_id) : r.days;
+  const source = r => {
+    const days = daysOf(r);
+    if (!days) return t('wo.src_shift');
+    const n = days.split(',').length;
+    const txt = changed.has(r.employee_id) || r.since === offState.month ? t('wo.src_month') : t('wo.src_since', { m: r.since });
+    return txt + (n > 1 ? ` • ${t('wo.n_days', { n })}` : '');
+  };
+  // the shift's days off are outlined while the employee has none of their own
+  const cell = r => {
+    const own = new Set(daysOf(r).split(',').filter(Boolean));
+    const work = (r.work_days || '').split(',');
+    return `<div class="days" data-emp="${r.employee_id}">${[0, 1, 2, 3, 4, 5, 6].map(d =>
+      `<label class="day${!own.size && r.work_days && !work.includes(String(d)) ? ' dflt' : ''}"><input type="checkbox" value="${d}" ${own.has(String(d)) ? 'checked' : ''} ${canEdit ? '' : 'disabled'}><span>${t('days.short.' + d)}</span></label>`).join('')}</div>`;
+  };
+  const draw = () => {
+    const q = offState.q.toLowerCase();
+    const rows = items.filter(r => (!offState.department_id || String(r.department_id) === offState.department_id) &&
+      (!offState.shift_id || String(r.shift_id) === offState.shift_id) &&
+      (!q || [r.emp_no, r.name_ar, r.name_en].some(v => String(v).toLowerCase().includes(q))));
+    $('#w-tbl').innerHTML = table([
+      { label: t('f.name'), html: r => `<b>${esc(nm(r))}</b><br><small class="muted">${[r.emp_no, nm(r, 'dept'), nm(r, 'shift')].filter(Boolean).map(esc).join(' • ')}</small>` },
+      { label: t('f.weekly_off'), html: cell },
+      { label: t('f.source'), html: r => `<small class="muted" data-src="${r.employee_id}">${esc(source(r))}</small>` },
+    ], rows);
+    if ($('#w-save')) $('#w-save').disabled = !changed.size;
+  };
+  const load = async () => {
+    const d = await api('GET', '/api/weekly-offs?month=' + offState.month);
+    if (S.page !== 'weeklyoffs' || d.month !== offState.month) return;
+    items = d.items; changed.clear(); draw();
+  };
+  $('#w-tbl').addEventListener('change', e => {
+    const box = e.target.closest('[data-emp]');
+    if (!box) return;
+    const r = items.find(x => String(x.employee_id) === box.dataset.emp);
+    const days = $$('input:checked', box).map(x => x.value);
+    if (days.length > 6) { e.target.checked = false; return; }
+    const v = days.join(',');
+    if (v === r.days) changed.delete(r.employee_id); else changed.set(r.employee_id, v);
+    const value = e.target.value;
+    box.outerHTML = cell(r);
+    $(`[data-emp="${r.employee_id}"] input[value="${value}"]`).focus();
+    $(`[data-src="${r.employee_id}"]`).textContent = source(r);
+    $('#w-save').disabled = !changed.size;
+  });
+  $('#w-month').onchange = async e => {
+    const v = e.target.value;
+    if (!/^20\d\d-\d\d$/.test(v) || (changed.size && !await confirmDialog(t('wo.discard')))) { e.target.value = offState.month; return; }
+    offState.month = v;
+    load().catch(err => toast(errText(err), 'err'));
+  };
+  $('#w-dept').onchange = e => { offState.department_id = e.target.value; draw(); };
+  $('#w-shift').onchange = e => { offState.shift_id = e.target.value; draw(); };
+  $('#w-q').addEventListener('input', debounce(e => { offState.q = e.target.value.trim(); draw(); }));
+  if (canEdit) {
+    $('#w-save').onclick = async e => {
+      e.currentTarget.disabled = true;
+      try {
+        await api('PUT', '/api/weekly-offs', { month: offState.month, items: [...changed].map(([employee_id, days]) => ({ employee_id, days })) });
+        toast(t('c.saved'));
+        await load();
+      } catch (err) { toast(errText(err), 'err'); if ($('#w-save')) $('#w-save').disabled = !changed.size; }
+    };
+  }
+  await load();
+}
+
 // ------------------------------------------------------------------ generic CRUD pages
 const CRUD = {
   departments: {
@@ -1475,7 +1566,7 @@ async function pageSettings(view) {
 const auditState = { page: 1, q: '', action: '', entity: '', from: '', to: '' };
 async function pageAudit(view) {
   const actions = ['login', 'logout', 'login_failed', 'create', 'update', 'delete', 'punch_in', 'punch_out', 'punch_break_out', 'punch_break_in', 'punch_rejected', 'export', 'backup', 'backup_download', 'password_changed'];
-  const ents = ['employees', 'employee', 'shifts', 'locations', 'departments', 'leaves', 'users', 'user', 'punches', 'punch', 'settings', 'backup', 'report_daily', 'report_monthly', 'report_attendance'];
+  const ents = ['employees', 'employee', 'shifts', 'locations', 'departments', 'leaves', 'weekly_offs', 'users', 'user', 'punches', 'punch', 'settings', 'backup', 'report_daily', 'report_monthly', 'report_attendance'];
   view.innerHTML = `<div class="page-h"><h2>${t('a.title')}</h2></div>
     <div class="toolbar card">
       ${selectHtml('a-action', actions.map(a => [a, t('act.' + a)]), auditState.action, `${t('a.action')}: ${t('c.all')}`)}

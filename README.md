@@ -133,7 +133,7 @@ Import the GitHub repo into Vercel, add a Neon database from Vercel's Storage ta
 
 1. **منصة الجوال PWA** وليست تطبيقًا أصليًا من المتاجر. تعمل على Android و iOS، وتُثبت من المتصفح وتدعم GPS والعمل دون اتصال. *If store apps are required, the same REST API can back a Flutter/React Native client.*
 2. **المنطقة الزمنية** للمنشأة UTC+3 (الرياض) افتراضيًا، وتُعدل من الإعدادات. الأوقات تُحسب وتُعرض بتوقيت المنشأة وليس بتوقيت الجهاز.
-3. **أيام العمل** الافتراضية في البيانات التجريبية من الأحد إلى الخميس، وتُضبط لكل وردية.
+3. **أيام العمل** الافتراضية في البيانات التجريبية من الأحد إلى الخميس، وتُضبط لكل وردية. ويمكن تحديد **يوم إجازة أسبوعي مختلف لكل موظف ولكل شهر** من صفحة «الإجازة الأسبوعية» (المدير والموارد البشرية): يحل محل أيام راحة الوردية، ويستمر حتى يُغيَّر في شهر لاحق، ولا يغيّر الأشهر السابقة. *(Weekly days off can be set per employee per month; they replace the shift's days off until a later month changes them.)*
 4. **الوردية الحالية للموظف** هي المستخدمة في احتساب التقارير، فلا يُحفظ تاريخ تغيير الورديات. ويُستبعد الموظف «غير النشط» من التقارير.
 5. **احتساب التأخير** يبدأ من بداية الوردية متى تجاوز فترة السماح. **الإضافي** هو ما بعد نهاية الوردية متى تجاوز الحد المحدد، والعمل في يوم الراحة كله إضافي. **الاستراحة** تُخصم من مدة العمل.
 6. **الخرائط** من OpenStreetMap و**العنوان التقريبي** من Nominatim، وكلاهما مجاني ويعمل عند توفر الإنترنت فقط. للاستخدام الكثيف يُنصح بمزود مدفوع (Google Maps أو Mapbox).
@@ -164,6 +164,7 @@ data/                  database, backups, server.log (created at runtime)
 | POST | `/api/punch` `{uuid,type,lat,lng,accuracy,client_time,offline}` | any (linked employee) |
 | GET | `/api/my/punches` | any |
 | GET/POST/PUT/DELETE | `/api/{employees,shifts,locations,departments,leaves}` | staff (scoped) |
+| GET · PUT | `/api/weekly-offs?month=YYYY-MM` · `{month, items:[{employee_id, days}]}` | staff (scoped) · admin, hr |
 | GET/POST/PUT/DELETE | `/api/punches` (edits require `reason`) | admin, hr |
 | GET | `/api/dashboard`, `/api/reports/daily`, `/api/reports/monthly` (+ `.xlsx?lang=ar|en`) | staff |
 | GET/POST/PUT/DELETE | `/api/users` | admin, hr |

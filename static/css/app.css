@@ -110,6 +110,10 @@ label.inline { display: inline-flex; align-items: center; gap: 6px; color: var(-
 .day input { position: absolute; opacity: 0; pointer-events: none; }
 .day span { display: inline-block; padding: 6px 12px; border: 1px solid var(--line); border-radius: 999px; cursor: pointer; font-size: .86rem; user-select: none; }
 .day input:checked + span { background: var(--primary); border-color: var(--primary); color: #fff; }
+.day.dflt span { border: 1px dashed var(--primary); color: var(--primary); }
+.day input:disabled + span { cursor: default; }
+#w-tbl .day span { padding: 5px 9px; }
+@media (max-width: 600px) { #w-tbl th, #w-tbl td { padding-inline: 6px; } #w-tbl .day span { padding: 5px 7px; font-size: .78rem; } }
 .day input:focus-visible + span { outline: 2px solid var(--primary); }
 .form-err { background: var(--bad-soft); color: var(--bad); padding: 8px 12px; border-radius: 10px; margin: 6px 0 10px; font-size: .9rem; }
 
