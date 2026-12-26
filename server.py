@@ -131,6 +131,9 @@ CREATE TABLE IF NOT EXISTS leaves(
   id INTEGER PRIMARY KEY, employee_id INTEGER NOT NULL REFERENCES employees(id),
   type TEXT NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL, note TEXT,
   created_by INTEGER, created_at TEXT);
+CREATE TABLE IF NOT EXISTS weekly_offs(
+  id INTEGER PRIMARY KEY, employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  month TEXT NOT NULL, days TEXT NOT NULL DEFAULT '', UNIQUE(employee_id, month));
 CREATE TABLE IF NOT EXISTS punches(
   id INTEGER PRIMARY KEY, uuid TEXT UNIQUE, employee_id INTEGER NOT NULL REFERENCES employees(id),
   type TEXT NOT NULL, work_date TEXT NOT NULL, punch_time TEXT NOT NULL, client_time TEXT,
@@ -147,7 +150,7 @@ CREATE INDEX IF NOT EXISTS ix_audit_at ON audit_log(at);
 CREATE TABLE IF NOT EXISTS login_fails(ip TEXT NOT NULL, at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS ix_login_fails ON login_fails(ip, at);
 """
-PG_TABLES = ('audit_log', 'punches', 'leaves', 'sessions', 'users', 'employees', 'shifts', 'locations',
+PG_TABLES = ('audit_log', 'punches', 'leaves', 'weekly_offs', 'sessions', 'users', 'employees', 'shifts', 'locations',
              'departments', 'settings', 'login_fails')
 
 
@@ -209,6 +212,47 @@ def hm_to_min(s):
 def js_weekday(d):
     """0 = Sunday ... 6 = Saturday (same as JavaScript)."""
     return (d.weekday() + 1) % 7
+
+
+def month_key(d):
+    return d.isoformat()[:7]
+
+
+def next_month(month):
+    return month_key(date.fromisoformat(month + '-01') + timedelta(days=31))
+
+
+def load_weekly_offs(db, emp_id=None):
+    """{employee_id: [(month, days), ...]}, oldest month first."""
+    out = {}
+    for r in db.execute('SELECT employee_id, month, days FROM weekly_offs' +
+                        (' WHERE employee_id=?' if emp_id else '') + ' ORDER BY month', (emp_id,) if emp_id else ()):
+        out.setdefault(r['employee_id'], []).append((r['month'], r['days']))
+    return out
+
+
+def weekly_off_for(entries, month):
+    """(days, since): the employee's own weekly days off in `month` and the month they were set in.
+    A setting stays in force until a later month has its own; days '' = the shift's days off apply."""
+    days, since = '', None
+    for m, v in entries or ():
+        if m > month:
+            break
+        days, since = v, m
+    return days, since
+
+
+def off_days(shift, entries, d):
+    """Weekdays off (as strings) in the month of `d`: the employee's own ones, otherwise the shift's."""
+    own = weekly_off_for(entries, month_key(d))[0]
+    if own:
+        return own.split(',')
+    work = (shift['work_days'] or '').split(',')
+    return [str(i) for i in range(7) if str(i) not in work]
+
+
+def is_scheduled(shift, entries, d):
+    return str(js_weekday(d)) not in off_days(shift, entries, d)
 
 
 def mins(td):
@@ -666,6 +710,7 @@ def employee_full(db, emp_id):
         return None
     emp = dict(r)
     emp['sites'] = employee_sites(db, emp)
+    emp['weekly_offs'] = load_weekly_offs(db, emp_id).get(emp_id, [])
     return emp
 
 
@@ -727,11 +772,11 @@ def today_state(db, emp, st):
     ps = {p['type']: punch_public(p) for p in rows if p['type'] in ('in', 'out')}
     breaks = [punch_public(p) for p in rows if p['type'] in BREAK_TYPES]
     d = date.fromisoformat(wd)
-    scheduled = str(js_weekday(d)) in (emp['work_days'] or '').split(',')
+    scheduled = is_scheduled(emp, emp['weekly_offs'], d)
     leave = db.execute('SELECT type, note FROM leaves WHERE employee_id=? AND start_date<=? AND end_date>=?',
                        (emp['id'], wd, wd)).fetchone()
     return {'work_date': wd, 'in': ps.get('in'), 'out': ps.get('out'), 'scheduled': scheduled,
-            'leave': dict(leave) if leave else None, 'breaks': breaks,
+            'off_days': off_days(emp, emp['weekly_offs'], d), 'leave': dict(leave) if leave else None, 'breaks': breaks,
             'on_break': bool(breaks) and breaks[-1]['type'] == 'break_out'}
 
 
@@ -791,7 +836,7 @@ def check_checkout_window(ctx, emp, work_date, punch_time):
     st = ctx.st
     before, after = ival(st, 'checkout_before_end_max_min'), ival(st, 'checkout_after_end_max_min')
     d = date.fromisoformat(work_date)
-    if not (before or after) or emp['exempt_rules'] or str(js_weekday(d)) not in (emp['work_days'] or '').split(','):
+    if not (before or after) or emp['exempt_rules'] or not is_scheduled(emp, emp['weekly_offs'], d):
         return  # no limits on days off or for employees exempt from attendance rules
     end = shift_window(emp, d)[1]
     at = to_local(punch_time, st)
@@ -1110,6 +1155,58 @@ def api_ent_delete(ctx):
         raise ApiError(409, 'in_use')
     ctx.audit('delete', spec['table'], rid, dict(row))
     ctx.db.commit()
+    return {'ok': True}
+
+
+# ---------------------------------------------------------------- weekly days off (per employee, per month)
+
+def month_param(v):
+    v = str(v or '')
+    if not re.fullmatch(r'20\d\d-(0[1-9]|1[0-2])', v):
+        raise ApiError(400, 'invalid', field='month')
+    return v
+
+
+@route('GET', '/api/weekly-offs', STAFF)
+def api_weekly_offs(ctx):
+    month = month_param(ctx.q('month') or month_key(local_now(ctx.st).date()))
+    offs = load_weekly_offs(ctx.db)
+    s, sa = scope_sql(ctx.scope_ids(), 'e.id')
+    items = []
+    for r in ctx.db.execute(
+            '''SELECT e.id employee_id, e.emp_no, e.name_ar, e.name_en, e.department_id, e.shift_id,
+                      d.name_ar dept_ar, d.name_en dept_en, s.name_ar shift_ar, s.name_en shift_en, s.work_days
+               FROM employees e LEFT JOIN departments d ON d.id=e.department_id LEFT JOIN shifts s ON s.id=e.shift_id
+               WHERE e.status='active' ''' + s + ' ORDER BY e.emp_no', sa).fetchall():
+        days, since = weekly_off_for(offs.get(r['employee_id']), month)
+        items.append(dict(r, days=days, since=since))
+    return {'month': month, 'items': items}
+
+
+@route('PUT', '/api/weekly-offs', ADMIN_HR)
+def api_weekly_offs_save(ctx):
+    db, month = ctx.db, month_param(ctx.body.get('month'))
+    items = ctx.body.get('items')
+    if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+        raise ApiError(400, 'invalid', field='weekly_off')
+    offs = load_weekly_offs(db)
+    past = month < month_key(local_now(ctx.st).date())
+    upsert = ('INSERT INTO weekly_offs(employee_id,month,days) VALUES(?,?,?) '
+              'ON CONFLICT(employee_id,month) DO UPDATE SET days=excluded.days')
+    for i in items:
+        emp_id = coerce('ref:employees!', i.get('employee_id'), 'employee_id', db)
+        days = coerce('days', i.get('days'), 'weekly_off') or ''
+        if len(days.split(',')) == 7:
+            raise ApiError(400, 'invalid', field='weekly_off')
+        entries = offs.get(emp_id, [])
+        old = weekly_off_for(entries, month)[0]
+        if past and next_month(month) not in dict(entries):
+            # correcting a past month must not change the months after it
+            db.execute(upsert, (emp_id, next_month(month), old))
+        db.execute(upsert, (emp_id, month, days))
+        if days != old:
+            ctx.audit('update', 'weekly_offs', emp_id, {'month': month, 'days': [old, days]})
+    db.commit()
     return {'ok': True}
 
 
@@ -1474,8 +1571,8 @@ def gps_info(p):
             'distance_m': p['distance_m'], 'in_fence': p['in_fence']} if p['lat'] is not None else None
 
 
-def compute_day(emp, shift, d, pin, pout, leave, st, now_l, gps, brk=()):
-    scheduled = bool(shift) and str(js_weekday(d)) in shift['work_days'].split(',')
+def compute_day(emp, shift, d, pin, pout, leave, st, now_l, gps, brk=(), offs=()):
+    scheduled = bool(shift) and is_scheduled(shift, offs, d)
     if not (scheduled or pin or pout):
         return None
     row = {
@@ -1608,6 +1705,7 @@ def report_rows(db, st, d1, d2, scope, department_id=None, shift_id=None, employ
                          (d1.isoformat(), d2.isoformat())):
         if lv['employee_id'] in ids:
             leaves.setdefault(lv['employee_id'], []).append(lv)
+    offs = load_weekly_offs(db)
     rows = []
     for d in daterange(d1, d2):
         ds = d.isoformat()
@@ -1615,7 +1713,7 @@ def report_rows(db, st, d1, d2, scope, department_id=None, shift_id=None, employ
             pp = punches.get((e['id'], ds), {})
             lv = next((x for x in leaves.get(e['id'], []) if x['start_date'] <= ds <= x['end_date']), None)
             r = compute_day(e, shifts.get(e['shift_id']), d, pp.get('in'), pp.get('out'), lv, st, now_l, gps,
-                            pp.get('breaks', ()))
+                            pp.get('breaks', ()), offs.get(e['id'], ()))
             if r:
                 rows.append(r)
     return rows
